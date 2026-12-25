@@ -8,6 +8,8 @@ import {
   readdirSync,
   rmSync,
 } from 'node:fs';
+import ignore from 'ignore';
+import type { Ignore } from 'ignore';
 import { dirname, join, relative } from 'pathslash';
 import type { DatabaseDialect } from '../config.ts';
 import { PLACEHOLDER_DB_URL, writeDrizzleConfig } from '../drizzle/config.ts';
@@ -56,12 +58,12 @@ export function hasDeploySchemaDrift(root: string, dialect: DatabaseDialect): bo
     return false;
   }
 
-  const driftRoot = mkDeployDriftCheckRoot(root);
-  const driftProjectRoot = join(driftRoot, 'project');
-
-  createDeployDriftProject(root, driftProjectRoot);
-
+  let driftRoot: string | undefined;
   try {
+    driftRoot = mkDeployDriftCheckRoot(root);
+    const driftProjectRoot = join(driftRoot, 'project');
+    createDeployDriftProject(root, driftProjectRoot);
+
     const migrationsDir = readProjectPaths(driftProjectRoot).migrationsDir;
     const before = snapshotDir(migrationsDir);
     const driftAuthSchemaPath = join(driftProjectRoot, '.void', 'better-auth-schema.ts');
@@ -86,7 +88,9 @@ export function hasDeploySchemaDrift(root: string, dialect: DatabaseDialect): bo
   } catch (error) {
     throw new Error(formatDeploySchemaDriftCheckError(error), { cause: error });
   } finally {
-    rmSync(driftRoot, { recursive: true, force: true });
+    if (driftRoot) {
+      rmSync(driftRoot, { recursive: true, force: true });
+    }
     cleanupDeployDriftCheckRoot(root);
   }
 }
@@ -147,19 +151,11 @@ function formatDeploySchemaDriftCheckError(error: unknown): string {
   ].join('\n\n');
 }
 
+type IgnoreRules = { base: string; matcher: Ignore };
+
 function createDeployDriftProject(root: string, driftProjectRoot: string): void {
   mkdirSync(driftProjectRoot, { recursive: true });
-
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (DRIFT_PROJECT_SKIPPED_ENTRIES.has(entry.name)) {
-      continue;
-    }
-
-    const source = join(root, entry.name);
-    const target = join(driftProjectRoot, entry.name);
-
-    cpSync(source, target, { recursive: true });
-  }
+  copyDeployDriftDirectory(root, root, driftProjectRoot, []);
 
   // The build-generated Better Auth schema participates in `void db generate`, so
   // it must also participate in the isolated drift check. The generated tsconfig
@@ -174,6 +170,55 @@ function createDeployDriftProject(root: string, driftProjectRoot: string): void 
       cpSync(source, target);
     }
   }
+}
+
+function copyDeployDriftDirectory(
+  root: string,
+  sourceDir: string,
+  targetDir: string,
+  inheritedRules: Array<IgnoreRules>,
+): void {
+  const rules = [...inheritedRules];
+  const gitignorePath = join(sourceDir, '.gitignore');
+  if (existsSync(gitignorePath)) {
+    rules.push({ base: sourceDir, matcher: ignore().add(readFileSync(gitignorePath, 'utf8')) });
+  }
+
+  for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
+    if (sourceDir === root && DRIFT_PROJECT_SKIPPED_ENTRIES.has(entry.name)) {
+      continue;
+    }
+
+    const source = join(sourceDir, entry.name);
+    if (isGitIgnored(source, entry.isDirectory(), rules)) {
+      continue;
+    }
+
+    const target = join(targetDir, entry.name);
+    if (entry.isDirectory()) {
+      mkdirSync(target, { recursive: true });
+      copyDeployDriftDirectory(root, source, target, rules);
+      continue;
+    }
+    cpSync(source, target);
+  }
+}
+
+function isGitIgnored(entryPath: string, isDirectory: boolean, rules: Array<IgnoreRules>): boolean {
+  let ignored = false;
+  for (const { base, matcher } of rules) {
+    const path = relative(base, entryPath).replaceAll('\\', '/');
+    if (!path || path.startsWith('../')) {
+      continue;
+    }
+    const result = matcher.test(isDirectory ? `${path}/` : path);
+    if (result.ignored) {
+      ignored = true;
+    } else if (result.unignored) {
+      ignored = false;
+    }
+  }
+  return ignored;
 }
 
 function mkDeployDriftCheckRoot(root: string): string {

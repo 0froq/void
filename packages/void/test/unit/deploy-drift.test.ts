@@ -64,6 +64,55 @@ describe('hasDeploySchemaDrift', { timeout: driftTestTimeout }, () => {
     );
   });
 
+  it('skips git-ignored entries when copying the drift project', () => {
+    const root = createTempApp();
+    writeSqliteSchema(root);
+    generateMigrations(root);
+
+    writeFileSync(join(root, '.gitignore'), 'cargo-target/\n*.log\n!important.log\n');
+    mkdirSync(join(root, 'cargo-target'), { recursive: true });
+    writeFileSync(join(root, 'cargo-target', 'big.bin'), 'x');
+    writeFileSync(join(root, 'debug.log'), 'x');
+    writeFileSync(join(root, 'important.log'), 'x');
+    mkdirSync(join(root, 'workspace', 'app', 'output'), { recursive: true });
+    writeFileSync(join(root, 'workspace', 'app', '.gitignore'), 'output/\n');
+    writeFileSync(join(root, 'workspace', 'app', 'output', 'out.txt'), 'x');
+    mkdirSync(join(root, 'workspace', 'src'), { recursive: true });
+    writeFileSync(join(root, 'workspace', 'src', 'keep.txt'), 'x');
+
+    const schemaPath = join(root, 'db', 'schema.ts');
+    writeFileSync(
+      schemaPath,
+      [
+        'import { existsSync as __existsSync } from "node:fs";',
+        'if (process.cwd().includes("deploy-drift-check")) {',
+        '  if (__existsSync("cargo-target/big.bin")) throw new Error("copied root git-ignored directory");',
+        '  if (__existsSync("workspace/app/output/out.txt")) throw new Error("copied nested git-ignored directory");',
+        '  if (__existsSync("debug.log")) throw new Error("copied git-ignored file");',
+        '  if (!__existsSync("important.log")) throw new Error("dropped negated git-ignored file");',
+        '  if (!__existsSync("workspace/src/keep.txt")) throw new Error("dropped ordinary project file");',
+        '}',
+        readFileSync(schemaPath, 'utf8'),
+      ].join('\n'),
+    );
+
+    expect(hasDeploySchemaDrift(root, 'sqlite')).toBe(false);
+  });
+
+  it('removes the drift check directory when copying fails', () => {
+    const root = createTempApp();
+    writeSqliteSchema(root);
+    generateMigrations(root);
+
+    mkdirSync(join(root, '.gitignore'));
+    writeFileSync(join(root, '.gitignore', 'not-a-file.txt'), 'x');
+
+    expect(() => hasDeploySchemaDrift(root, 'sqlite')).toThrow(
+      'Failed to check Drizzle schema drift during deploy.',
+    );
+    expect(existsSync(join(root, '.void', 'deploy-drift-check'))).toBe(false);
+  });
+
   it('keeps generated Better Auth tables in the deploy drift check', () => {
     const root = createTempApp();
     writeSqliteSchema(root);
